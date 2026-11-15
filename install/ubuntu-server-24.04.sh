@@ -153,6 +153,9 @@ PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 EOF
+# sshd -t needs the privilege separation dir, which only exists once the
+# (socket-activated) service has started; create it so validation works.
+install -d -m 0755 /run/sshd
 if ! sshd -t; then
   rm -f "$SSHD_HARDENING"
   echo "Error: sshd rejected the hardening config; SSH settings left unchanged."

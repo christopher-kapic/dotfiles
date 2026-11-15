@@ -425,6 +425,9 @@ if $install_openssh; then
     if ! [[ "$HARDEN_SSH" =~ ^[Nn] ]]; then
       printf '%s\n' "PermitRootLogin no" "PasswordAuthentication no" "KbdInteractiveAuthentication no" \
         | sudo tee "$SSHD_HARDENING" > /dev/null
+      # sshd -t needs /run/sshd, which only exists once the socket-activated
+      # service has started.
+      sudo install -d -m 0755 /run/sshd
       if sudo sshd -t; then
         sudo systemctl try-restart ssh
         echo "SSH restricted to key-based auth."
