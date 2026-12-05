@@ -45,7 +45,19 @@ fi
 # until it's valid. Private keys are rejected, and any extra pasted lines (e.g.
 # the body of a multi-line private key) are discarded so they can't leak into
 # later prompts. Pass "optional" to allow an empty answer.
-SSH_PUBKEY_REGEX='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+=*( .*)?$'
+#
+# Post-quantum SSH: OpenSSH 10.5+ supports hybrid post-quantum login keys
+# (ssh-mldsa44-ed25519 = ML-DSA-44 + Ed25519). Once detect_ssh_pq_support finds
+# them supported, ONLY those keys are accepted. Older OpenSSH can't use them at
+# all, so there classical keys are accepted until the machine is upgraded.
+SSH_PQ_KEY_TYPE=ssh-mldsa44-ed25519
+SSH_PQ_KEX="mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com"
+SSH_PQ_PUBKEY_REGEX='^ssh-mldsa44-ed25519 [A-Za-z0-9+/]+=*( .*)?$'
+SSH_CLASSICAL_PUBKEY_REGEX='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+=*( .*)?$'
+SSH_PQ_KEYS=false
+SSH_PUBKEY_REGEX=$SSH_CLASSICAL_PUBKEY_REGEX
+if [ "$(id -u)" -eq 0 ]; then SSH_SUDO=; else SSH_SUDO=sudo; fi
+
 read_ssh_public_key() {
   while true; do
     if ! read -rp "> " SSH_PUBLIC_KEY && [ -z "$SSH_PUBLIC_KEY" ]; then
@@ -57,14 +69,119 @@ read_ssh_public_key() {
       [ "$1" = "optional" ] && return 0
       echo "Error: No SSH key provided. Key-based authentication is required."
     elif [[ "$SSH_PUBLIC_KEY" == *"PRIVATE KEY"* || "$SSH_PUBLIC_KEY" == PuTTY-User-Key-File-* ]]; then
-      echo "Error: That is a PRIVATE key - never paste it anywhere. Paste the .pub file instead (e.g. ~/.ssh/id_ed25519.pub)."
+      echo "Error: That is a PRIVATE key - never paste it anywhere. Paste the .pub file instead (e.g. ~/.ssh/id_mldsa44_ed25519.pub)."
     elif [[ "$SSH_PUBLIC_KEY" =~ $SSH_PUBKEY_REGEX ]] && ssh-keygen -l -f /dev/stdin <<< "$SSH_PUBLIC_KEY" &> /dev/null; then
       return 0
+    elif ! $SSH_PQ_KEYS && [[ "$SSH_PUBLIC_KEY" =~ $SSH_PQ_PUBKEY_REGEX ]]; then
+      echo "Error: This machine's OpenSSH is older than 10.5 and can't use post-quantum keys yet."
+      echo "Paste a classical key (e.g. ~/.ssh/id_ed25519.pub) for now, or upgrade OpenSSH first. Try again:"
+    elif $SSH_PQ_KEYS && [[ "$SSH_PUBLIC_KEY" =~ $SSH_CLASSICAL_PUBKEY_REGEX ]]; then
+      echo "Error: Only post-quantum ($SSH_PQ_KEY_TYPE) keys are accepted on this machine."
+      echo "On your computer (needs OpenSSH 10.5+), run: ssh-keygen -t mldsa44-ed25519"
+      echo "then paste the new .pub file. Try again:"
     else
-      echo "Error: Not a valid SSH public key (expected e.g. 'ssh-ed25519 AAAA... comment'). Try again:"
+      echo "Error: Not a valid SSH public key (expected e.g. '$SSH_PQ_KEY_TYPE AAAA... comment' or 'ssh-ed25519 AAAA... comment'). Try again:"
     fi
     SSH_PUBLIC_KEY=
   done
+}
+
+# Switch to post-quantum-only keys if this machine's OpenSSH supports them.
+# Call after openssh is installed: the client and server come from the same
+# OpenSSH build, so the client's key list reflects what sshd can verify.
+detect_ssh_pq_support() {
+  if ssh -Q key 2>/dev/null | grep -qxF "$SSH_PQ_KEY_TYPE"; then
+    SSH_PQ_KEYS=true
+    SSH_PUBKEY_REGEX=$SSH_PQ_PUBKEY_REGEX
+    echo "OpenSSH supports post-quantum keys: only $SSH_PQ_KEY_TYPE keys will be accepted."
+  else
+    SSH_PQ_KEYS=false
+    SSH_PUBKEY_REGEX=$SSH_CLASSICAL_PUBKEY_REGEX
+    echo "Note: $(ssh -V 2>&1 | cut -d, -f1) predates post-quantum login keys (OpenSSH 10.5+),"
+    echo "so classical keys are accepted. Key exchange is still post-quantum."
+  fi
+}
+
+# True if authorized_keys file $1 holds a post-quantum key (key options before
+# the type are allowed; comment lines are ignored).
+has_pq_key() {
+  $SSH_SUDO test -f "$1" &&
+    $SSH_SUDO grep -vE '^[[:space:]]*#' "$1" | grep -qE "(^|[[:space:]])$SSH_PQ_KEY_TYPE "
+}
+
+# Print the non-root users that have authorized keys but no post-quantum one.
+# Limiting sshd to post-quantum keys would lock them out.
+users_without_pq_key() {
+  local name home f has_keys
+  getent passwd | while IFS=: read -r name _ _ _ _ home _; do
+    [ "$name" = root ] && continue
+    has_keys=false
+    for f in "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2"; do
+      $SSH_SUDO test -f "$f" || continue
+      if has_pq_key "$f"; then continue 2; fi
+      if $SSH_SUDO grep -qvE '^[[:space:]]*(#|$)' "$f"; then has_keys=true; fi
+    done
+    if $has_keys; then echo "$name"; fi
+  done
+  return 0
+}
+
+# Write the sshd hardening drop-in and validate it (the caller restarts sshd).
+# sshd uses the first value it sees and the sshd_config.d includes come first,
+# so 00- wins over e.g. 50-cloud-init.conf (which enables password auth on
+# cloud images). It sets:
+#   - key-only login, no root login
+#   - post-quantum key exchange only (whichever of SSH_PQ_KEX this OpenSSH
+#     has; sntrup761 since 9.0, ML-KEM since 9.9), so no session can be
+#     recorded now and decrypted by a future quantum computer
+#   - post-quantum login keys only, once every user with keys has one
+# If sshd rejects the result, the previous drop-in (if any) is restored and
+# this returns 1.
+SSHD_HARDENING=/etc/ssh/sshd_config.d/00-dotfiles-hardening.conf
+apply_sshd_hardening() {
+  local kex="" alg pq_keys_only=false no_pq_users previous=""
+  for alg in $SSH_PQ_KEX; do
+    if ssh -Q kex 2>/dev/null | grep -qxF "$alg"; then kex="${kex:+$kex,}$alg"; fi
+  done
+  if [ -z "$kex" ]; then
+    echo "Warning: this OpenSSH has no post-quantum key exchange (needs 9.0+); leaving the default."
+  fi
+  if $SSH_PQ_KEYS; then
+    no_pq_users=$(users_without_pq_key)
+    if [ -z "$no_pq_users" ]; then
+      pq_keys_only=true
+    else
+      echo "Warning: not limiting SSH to post-quantum keys yet. These users only have"
+      echo "classical keys and would be locked out:"
+      echo "$no_pq_users" | sed 's/^/  - /'
+      echo "Re-run this script for each to add a $SSH_PQ_KEY_TYPE key, then it will be enforced."
+    fi
+  fi
+
+  if $SSH_SUDO test -f "$SSHD_HARDENING"; then previous=$($SSH_SUDO cat "$SSHD_HARDENING"); fi
+  {
+    echo "# Managed by the dotfiles install scripts; re-run them to refresh."
+    echo "PermitRootLogin no"
+    echo "PasswordAuthentication no"
+    echo "KbdInteractiveAuthentication no"
+    if [ -n "$kex" ]; then echo "KexAlgorithms $kex"; fi
+    if $pq_keys_only; then echo "PubkeyAcceptedAlgorithms $SSH_PQ_KEY_TYPE"; fi
+  } | $SSH_SUDO tee "$SSHD_HARDENING" > /dev/null
+
+  # sshd -t needs the privilege separation dir, which only exists once the
+  # (socket-activated) service has started; create it so validation works.
+  $SSH_SUDO install -d -m 0755 /run/sshd
+  if ! $SSH_SUDO sshd -t; then
+    if [ -n "$previous" ]; then
+      printf '%s\n' "$previous" | $SSH_SUDO tee "$SSHD_HARDENING" > /dev/null
+    else
+      $SSH_SUDO rm -f "$SSHD_HARDENING"
+    fi
+    return 1
+  fi
+  echo "SSH hardened: key-only login, no root login${kex:+, post-quantum key exchange only}."
+  if $pq_keys_only; then echo "SSH login limited to post-quantum ($SSH_PQ_KEY_TYPE) keys."; fi
+  return 0
 }
 
 echo "============================================"
@@ -121,8 +238,13 @@ USER_HOME=$(getent passwd "$NEW_USER" | cut -d: -f6)
 mkdir -p "$USER_HOME/.ssh"
 touch "$USER_HOME/.ssh/authorized_keys"
 
-# A key is only required if the user doesn't have one yet
-if [ -s "$USER_HOME/.ssh/authorized_keys" ]; then
+# A key is only required if the user doesn't have one yet (where OpenSSH
+# supports post-quantum keys: if they don't have a post-quantum one yet)
+detect_ssh_pq_support
+if $SSH_PQ_KEYS && ! has_pq_key "$USER_HOME/.ssh/authorized_keys"; then
+  echo "Paste a post-quantum ($SSH_PQ_KEY_TYPE) SSH public key for '$NEW_USER' (one line, then press Enter):"
+  read_ssh_public_key
+elif [ -s "$USER_HOME/.ssh/authorized_keys" ]; then
   echo "'$NEW_USER' already has authorized SSH keys. Paste another public key to add it, or press Enter to skip:"
   read_ssh_public_key optional
 else
@@ -142,27 +264,14 @@ chmod 700 "$USER_HOME/.ssh"
 chmod 600 "$USER_HOME/.ssh/authorized_keys"
 chown -R "$NEW_USER:$NEW_USER" "$USER_HOME/.ssh"
 
-# Harden the SSH daemon with a drop-in rather than editing sshd_config: sshd
-# uses the first value it sees and the sshd_config.d includes come first, so
-# 00- wins over e.g. 50-cloud-init.conf (which enables password auth on cloud
-# images). The config is validated before sshd is restarted.
+# Harden the SSH daemon with a drop-in rather than editing sshd_config (see
+# apply_sshd_hardening). The config is validated before sshd is restarted.
 echo "Configuring SSH daemon..."
-SSHD_HARDENING=/etc/ssh/sshd_config.d/00-dotfiles-hardening.conf
-cat > "$SSHD_HARDENING" << 'EOF'
-PermitRootLogin no
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-EOF
-# sshd -t needs the privilege separation dir, which only exists once the
-# (socket-activated) service has started; create it so validation works.
-install -d -m 0755 /run/sshd
-if ! sshd -t; then
-  rm -f "$SSHD_HARDENING"
+if ! apply_sshd_hardening; then
   echo "Error: sshd rejected the hardening config; SSH settings left unchanged."
   exit 1
 fi
 systemctl restart ssh
-echo "SSH configured: root login disabled, password authentication disabled."
 
 # =============================================================================
 # Step 4: Ask about server purpose and configure UFW firewall
